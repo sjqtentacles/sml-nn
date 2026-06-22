@@ -1,0 +1,5 @@
+(* sml-nn: public library basis (vendored tensor + autodiff + the nn sources). *)
+
+$(SML_LIB)/basis/basis.mlb
+
+sources.mlb

@@ -1,0 +1,13 @@
+(* Source files for the sml-nn library, in dependency order.
+   Vendored deps (sml-tensor, then sml-autodiff) come before our own sources.
+   Flat file list so it works with MLton directly and with tools/polybuild. *)
+
+$(SML_LIB)/basis/basis.mlb
+
+../lib/github.com/sjqtentacles/sml-tensor/tensor.sig
+../lib/github.com/sjqtentacles/sml-tensor/tensor.sml
+../lib/github.com/sjqtentacles/sml-autodiff/autodiff.sig
+../lib/github.com/sjqtentacles/sml-autodiff/autodiff.sml
+
+nn.sig
+nn.sml

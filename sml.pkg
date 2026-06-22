@@ -1,0 +1,6 @@
+package github.com/sjqtentacles/sml-nn
+
+require {
+  github.com/sjqtentacles/sml-autodiff
+  github.com/sjqtentacles/sml-tensor
+}
