@@ -15,6 +15,20 @@ struct
   (* product of a dimension list (empty product = 1, so a scalar has numel 1) *)
   fun prod xs = List.foldl (op * ) 1 xs
 
+  (* Number of elements of a shape supplied by the caller. Raises Shape on a
+     negative dimension, and when the product of the non-zero dimensions
+     exceeds 2^31 - 1: that bound keeps every stride and offset inside a
+     32-bit `int`, and makes both compilers agree on what is too large. *)
+  fun checkShape s =
+    let
+      fun go (d, acc) =
+        if d < 0 then raise Shape "negative dimension"
+        else if d = 0 then acc
+        else if acc > 2147483647 div d then raise Shape "too many elements"
+        else acc * d
+      val n = List.foldl go 1 s
+    in if List.exists (fn d => d = 0) s then 0 else n end
+
   (* row-major strides: stride_j = product of the dimensions after axis j *)
   fun stridesOf s =
     let fun go [] = []
@@ -45,13 +59,13 @@ struct
   (* ---- construction ---- *)
 
   fun build (s, v) =
-    if prod s = Vector.length v then { shape = s, data = v }
+    if checkShape s = Vector.length v then { shape = s, data = v }
     else raise Shape "data length does not match shape"
 
   fun fromList s xs = build (s, Vector.fromList xs)
   fun fromArray s a = build (s, Array.vector a)
   fun scalar x = { shape = [], data = Vector.fromList [x] }
-  fun fill s x = { shape = s, data = Vector.tabulate (prod s, fn _ => x) }
+  fun fill s x = { shape = s, data = Vector.tabulate (checkShape s, fn _ => x) }
   fun zeros s = fill s 0.0
   fun ones s = fill s 1.0
   fun fromRows rows =
@@ -91,7 +105,7 @@ struct
   (* ---- shape transforms ---- *)
 
   fun reshape newshape (t : t) =
-    if prod newshape = numel t then { shape = newshape, data = #data t }
+    if checkShape newshape = numel t then { shape = newshape, data = #data t }
     else raise Shape "reshape: size mismatch"
 
   fun flatten (t : t) = { shape = [numel t], data = #data t }
@@ -126,6 +140,7 @@ struct
 
   fun broadcastTo target (t : t) =
     let
+      val total = checkShape target
       val s = shape t
       val ns = length s and nt = length target
       val () = if nt >= ns then ()
@@ -140,7 +155,6 @@ struct
         ListPair.mapEq (fn (st, d) => if d = 1 then 0 else st)
                        (stridesOf padded, padded)
       val tStrides = stridesOf target
-      val total = prod target
       val data = #data t
       val out = Array.tabulate (total, fn oi =>
         let val coords = unravel (tStrides, oi)
@@ -190,6 +204,7 @@ struct
   fun prodAll ({ data, ... } : t) = Vector.foldl (op * ) 1.0 data
   fun meanAll t = sumAll t / Real.fromInt (numel t)
 
+  (* Real.max and Real.min skip a NaN operand; argmaxAll does the same. *)
   fun maxAll ({ data, ... } : t) =
     if Vector.length data = 0 then raise Shape "maxAll: empty tensor"
     else Vector.foldl Real.max (Vector.sub (data, 0)) data
@@ -204,7 +219,8 @@ struct
       fun go (i, bi, bv) =
         if i = n then bi
         else let val v = Vector.sub (data, i)
-             in if v > bv then go (i + 1, i, v) else go (i + 1, bi, bv) end
+             in if v > bv orelse (Real.isNan bv andalso not (Real.isNan v))
+                then go (i + 1, i, v) else go (i + 1, bi, bv) end
     in go (1, 0, Vector.sub (data, 0)) end
 
   (* ---- reductions along one axis ---- *)
@@ -247,7 +263,7 @@ struct
         else
           let
             val da = #data a and db = #data b
-            val out = Array.array (m * n, 0.0)
+            val out = Array.array (checkShape [m, n], 0.0)
             fun loopI i =
               if i = m then () else
               let
@@ -305,6 +321,10 @@ struct
                else raise Shape "einsum: operand count mismatch"
       val inLabels = List.map explode inSpecs
       val outLabels = explode rhsStr
+      val () = if List.all (List.all Char.isAlphaNum) (outLabels :: inLabels) then ()
+               else raise Shape "einsum: index is not a letter or digit"
+      val () = if length (nub outLabels) = length outLabels then ()
+               else raise Shape "einsum: repeated output index"
       val pairs = ListPair.zip (inLabels, tensors)
       val () = List.app
                  (fn (lbls, t) =>
@@ -348,7 +368,7 @@ struct
                ListPair.zip (List.map labelIndex lbls, stridesOf (shape t))))
           pairs
 
-      val out = Array.array (prod outShape, 0.0)
+      val out = Array.array (checkShape outShape, 0.0)
       val assign = Array.array (Int.max (nLabels, 1), 0)
 
       fun term () =
