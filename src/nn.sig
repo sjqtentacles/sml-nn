@@ -39,7 +39,8 @@ sig
   val numParams : model -> int
 
   (* Deterministic small initialisation from an integer seed (a reproducible
-     LCG); weights in roughly [-scale, scale], biases zero. *)
+     LCG); weights in roughly [-scale, scale], biases zero. Only the low 24
+     bits of the seed matter: seeds equal modulo 2^24 give the same vector. *)
   val initParams : model -> { seed : int, scale : real } -> real vector
 
   (* ---- inference (real space, sml-tensor backed) ---- *)
@@ -48,7 +49,9 @@ sig
   val predict : model -> real vector -> real vector -> real vector
 
   (* Average loss over a dataset, computed in real space (independent of the
-     autodiff path; the two agree to rounding). *)
+     autodiff path; the two agree to rounding). Here and in `step`, `train`
+     and `gradient`, a target whose length differs from the network output
+     raises `Shape`. *)
   val lossOf : model -> lossKind -> real vector
                -> (real vector * real vector) list -> real
 
@@ -72,7 +75,8 @@ sig
              -> real vector * optState * real
 
   (* Run `epochs` steps from `init`; returns the final parameters and the loss
-     at the start of each epoch (length `epochs`). *)
+     at the start of each epoch (length `epochs`). Raises `Shape` if `epochs`
+     is negative. *)
   val train : { model : model, loss : lossKind, optim : optimizer,
                 epochs : int, init : real vector }
               -> (real vector * real vector) list

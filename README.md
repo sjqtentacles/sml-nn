@@ -146,14 +146,14 @@ examples/
   demo.sml   tiny MLP trained on XOR
 test/
   harness.sml  shared assertion harness
-  test.sml     hand-derived linear golden + MLP loss curve + cross-checks (32 checks)
+  test.sml     hand-derived linear golden + MLP loss curve + cross-checks (68 checks)
   entry.sml / main.sml
 tools/polybuild  Poly/ML build wrapper
 ```
 
 ## Tests
 
-32 deterministic checks. The headline reference vectors are **hand-derived** on a
+68 deterministic checks. The headline reference vectors are **hand-derived** on a
 1-input/1-output linear model (`y = w*x + b`, MSE) where the loss (`6.5`),
 gradient (`[-8, -5]`), and the exact SGD trajectory (`[0.8, 0.5]` then
 `[1.05, 0.66]`, loss curve `[6.5, 0.65]`) are exact rationals - an independent
