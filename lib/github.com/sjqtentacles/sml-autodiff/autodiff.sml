@@ -42,7 +42,14 @@ struct
     fun mul ({ v = a, d = a' } : t, { v = b, d = b' } : t) =
           { v = a * b, d = a' * b + a * b' }
     fun divide ({ v = a, d = a' } : t, { v = b, d = b' } : t) =
-          { v = a / b, d = (a' * b - a * b') / (b * b) }
+          (* not (a'b - ab') / b^2: b^2 under/overflows long before b does.
+             A constant denominator is separate, since q may be infinite. *)
+          let
+            val q = a / b
+          in
+            { v = q
+            , d = if Real.== (b', 0.0) then a' / b else (a' - q * b') / b }
+          end
     fun neg ({ v, d } : t) = { v = ~v, d = ~d }
 
     fun exp ({ v, d } : t) = let val e = Math.exp v in { v = e, d = d * e } end
@@ -52,9 +59,25 @@ struct
     fun tan ({ v, d } : t) =
           let val c = Math.cos v in { v = Math.tan v, d = d / (c * c) } end
     fun sqrt ({ v, d } : t) =
-          let val s = Math.sqrt v in { v = s, d = d / (2.0 * s) } end
+          let
+            val s = Math.sqrt v
+          in
+            (* A constant 0 has derivative 0, not 0/0. *)
+            { v = s
+            , d = if Real.== (d, 0.0) andalso Real.== (s, 0.0) then 0.0
+                  else d / (2.0 * s) }
+          end
     fun pow ({ v, d } : t, c) =
-          { v = Math.pow (v, c), d = c * Math.pow (v, c - 1.0) * d }
+          let
+            val k = if Real.== (c, 0.0) then 0.0
+                    else c * Math.pow (v, c - 1.0)
+          in
+            (* k may be infinite (v = 0, c < 1); a constant still has
+               derivative 0, not inf * 0.  A NaN k is a domain error: keep it. *)
+            { v = Math.pow (v, c)
+            , d = if Real.== (d, 0.0) andalso not (Real.isNan k) then 0.0
+                  else k * d }
+          end
 
     (* Operator aliases last, so the elementary functions above keep the basis
        real arithmetic; callers may `open Dual` to use these on dual numbers. *)
@@ -65,16 +88,46 @@ struct
     val op ~ = neg
   end
 
-  fun deriv f x = Dual.deriv (f (Dual.var x))
+  (* NESTED DIFFERENTIATION.  A dual does not say which differentiation its
+     perturbation belongs to, so when an inner function closes over a dual of
+     an enclosing call, the outer perturbation leaks into the inner result.
+     The derivative channel is linear in the perturbations, so the leaked part
+     is exactly what the function yields with the inner seed set to 0.
+     `isolated subtract run` evaluates `run 1.0` (the seed scale) and, only when it
+     is itself running inside another differentiation, subtracts `run 0.0`.
+     `depth` counts the differentiations in progress; it is restored on
+     exceptions and never affects an un-nested call.  Where the derivative is
+     infinite, `run 0.0` is inf * 0 = NaN and says nothing about a leak: the
+     first result is kept. *)
+  val depth = ref 0
+
+  fun isolated subtract run =
+    let
+      val outer = !depth
+      val () = depth := outer + 1
+      val r =
+        (if outer = 0 then run 1.0 else subtract (run 1.0, run 0.0))
+        handle e => (depth := outer; raise e)
+    in
+      depth := outer; r
+    end
+
+  fun minus (a, b) = if Real.isNan b then a else Real.- (a, b)
+
+  fun minusVec (a, b) =
+    Vector.tabulate
+      (Vector.length a, fn i => minus (Vector.sub (a, i), Vector.sub (b, i)))
+
+  fun deriv f x = isolated minus (fn s => Dual.deriv (f { v = x, d = s }))
 
   fun directionalDeriv f x dir =
     let
       val n = Vector.length x
-      val seeded =
+      fun seeded s =
         Vector.tabulate
-          (n, fn j => { v = Vector.sub (x, j), d = Vector.sub (dir, j) })
+          (n, fn j => { v = Vector.sub (x, j), d = s * Vector.sub (dir, j) })
     in
-      Dual.deriv (f seeded)
+      isolated minus (fn s => Dual.deriv (f (seeded s)))
     end
 
   fun grad f x =
@@ -84,13 +137,13 @@ struct
       Vector.tabulate
         (n, fn i =>
            let
-             val seeded =
+             fun seeded s =
                Vector.tabulate
                  (n, fn j =>
                     { v = Vector.sub (x, j)
-                    , d = if i = j then 1.0 else 0.0 })
+                    , d = if i = j then s else 0.0 })
            in
-             Dual.deriv (f seeded)
+             isolated minus (fn s => Dual.deriv (f (seeded s)))
            end)
     end
 
@@ -102,13 +155,14 @@ struct
         Vector.tabulate
           (n, fn j =>
              let
-               val seeded =
+               fun seeded s =
                  Vector.tabulate
                    (n, fn k =>
                       { v = Vector.sub (x, k)
-                      , d = if k = j then 1.0 else 0.0 })
+                      , d = if k = j then s else 0.0 })
              in
-               Vector.map Dual.deriv (field seeded)
+               isolated minusVec
+                 (fn s => Vector.map Dual.deriv (field (seeded s)))
              end)
       val m = if n = 0 then 0 else Vector.length (Vector.sub (cols, 0))
     in
@@ -127,15 +181,16 @@ struct
        `parents` pairs each parent with the local partial d(this)/d(parent),
        itself a dual.  Nodes get a strictly increasing `id`, and since a node
        is always created after its parents, descending-id order is a valid
-       reverse-topological order for the backward sweep. *)
+       reverse-topological order for the backward sweep.  Ids count every node
+       made by the process, so they are LargeInt: a 32-bit int would overflow. *)
     datatype node =
-      N of { id : int
+      N of { id : LargeInt.int
            , value : Dual.t
            , adj : Dual.t ref
            , parents : (Dual.t * node) list }
 
-    val counter = ref 0
-    fun fresh () = (counter := !counter + 1; !counter)
+    val counter = ref (0 : LargeInt.int)
+    fun fresh () = (counter := LargeInt.+ (!counter, 1); !counter)
 
     fun make (value, parents) =
       N { id = fresh ()
@@ -166,7 +221,7 @@ struct
     fun divide (x as N { value = xv, ... }, y as N { value = yv, ... }) =
       make ( Dual.divide (xv, yv)
            , [ (Dual.divide (one, yv), x)
-             , (Dual.neg (Dual.divide (xv, Dual.mul (yv, yv))), y) ])
+             , (Dual.neg (Dual.divide (Dual.divide (xv, yv), yv)), y) ])
 
     fun neg (x as N { value = xv, ... }) =
       make (Dual.neg xv, [(Dual.const ~1.0, x)])
@@ -193,7 +248,9 @@ struct
 
     fun pow (x as N { value = xv, ... }, c) =
       make ( Dual.pow (xv, c)
-           , [(Dual.mul (Dual.const c, Dual.pow (xv, c - 1.0)), x)])
+           , [ ( if Real.== (c, 0.0) then Dual.const 0.0
+                 else Dual.mul (Dual.const c, Dual.pow (xv, c - 1.0))
+               , x ) ])
 
     (* Operator aliases last, so the operations above keep basis real
        arithmetic for their scalar constants; callers `open Reverse`. *)
@@ -208,7 +265,7 @@ struct
     fun merge ([], ys) = ys
       | merge (xs, []) = xs
       | merge (x :: xs, y :: ys) =
-          if nodeId x >= nodeId y then x :: merge (xs, y :: ys)
+          if LargeInt.>= (nodeId x, nodeId y) then x :: merge (xs, y :: ys)
           else y :: merge (x :: xs, ys)
     fun split [] = ([], [])
       | split [a] = ([a], [])
@@ -220,15 +277,21 @@ struct
           let val (l, r) = split xs in merge (sortDesc l, sortDesc r) end
 
     (* Reverse sweep: accumulate adjoints from the output back to the inputs.
-       The graph is freshly built per call, so every adjoint starts at 0. *)
-    fun backward (output, seedAdj) =
+       A nested sweep reaches the nodes of the enclosing graph its function
+       closed over and leaves adjoints there, so every sweep first zeroes the
+       inputs (read afterwards even if unreachable) and each node it visits. *)
+    fun backward (inputs, output, seedAdj) =
       let
-        val seen = ref ([] : int list)
+        fun clear (N { adj, ... }) = adj := Dual.const 0.0
+        val () = Vector.app clear inputs
+        (* nodes are recognised by their adjoint cell: cheaper than by id *)
+        val seen = ref ([] : Dual.t ref list)
         val nodes = ref ([] : node list)
-        fun visit (nd as N { id, parents, ... }) =
-          if List.exists (fn i => i = id) (!seen) then ()
+        fun visit (nd as N { adj, parents, ... }) =
+          if List.exists (fn r => r = adj) (!seen) then ()
           else
-            ( seen := id :: !seen
+            ( clear nd
+            ; seen := adj :: !seen
             ; nodes := nd :: !nodes
             ; List.app (fn (_, p) => visit p) parents )
         val () = visit output
@@ -255,7 +318,7 @@ struct
         Vector.tabulate
           (n, fn i => Reverse.mkVarDual (Dual.const (Vector.sub (x, i))))
       val output = f inputs
-      val () = Reverse.backward (output, Dual.const 1.0)
+      val () = Reverse.backward (inputs, output, Dual.const 1.0)
       val grad =
         Vector.map
           (fn Reverse.N { adj, ... } => Dual.value (!adj))
@@ -275,18 +338,23 @@ struct
         Vector.tabulate
           (n, fn j =>
              let
-               val inputs =
-                 Vector.tabulate
-                   (n, fn i =>
-                      Reverse.mkVarDual
-                        { v = Vector.sub (x, i)
-                        , d = if i = j then 1.0 else 0.0 })
-               val output = f inputs
-               val () = Reverse.backward (output, Dual.const 1.0)
+               fun column s =
+                 let
+                   val inputs =
+                     Vector.tabulate
+                       (n, fn i =>
+                          Reverse.mkVarDual
+                            { v = Vector.sub (x, i)
+                            , d = if i = j then s else 0.0 })
+                   val output = f inputs
+                   val () = Reverse.backward (inputs, output, Dual.const 1.0)
+                 in
+                   Vector.map
+                     (fn Reverse.N { adj, ... } => Dual.deriv (!adj))
+                     inputs
+                 end
              in
-               Vector.map
-                 (fn Reverse.N { adj, ... } => Dual.deriv (!adj))
-                 inputs
+               isolated minusVec column
              end)
     in
       Vector.tabulate

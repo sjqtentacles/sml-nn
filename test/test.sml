@@ -160,6 +160,92 @@ struct
       (* w=0,b=0 -> sigmoid 0 = 0.5 *)
       val () = checkReal "sigmoid(0) = 0.5"
                  (0.5, Vector.sub (N.predict sigm (vec [0.0, 0.0]) (vec [1.0]), 0))
+
+      (* ===== optimiser state is a value ===== *)
+      val () = section "Adam state is not shared between steps"
+      val adam = N.adam { lr = 0.1, b1 = 0.9, b2 = 0.999, eps = 1e~8 }
+      val s0 = N.initState adam lin
+      fun steps (0, ps) = ps
+        | steps (k, (p, s)) =
+            let val (p', s', _) = N.step lin N.MSE adam (p, s) data
+            in steps (k - 1, (p', s')) end
+      val (_, s20) = steps (20, (p0, s0))
+      (* Adam's first step moves each parameter by lr against the gradient's
+         sign (up to eps): both gradients are positive at (3,3) *)
+      val p3 = vec [3.0, 3.0]
+      val (fromS0, _, _) = N.step lin N.MSE adam (p3, s0) data
+      val () = checkVec "initial state is unchanged after 20 steps" ([2.9, 2.9], fromS0)
+      val (again1, _, _) = N.step lin N.MSE adam (p3, s20) data
+      val (again2, _, _) = N.step lin N.MSE adam (p3, s20) data
+      val () = checkVec "same step twice gives the same result"
+                 (Vector.foldr (op ::) [] again1, again2)
+
+      (* ===== saturated inputs stay finite ===== *)
+      val () = section "large logits and activations"
+      fun stepLoss m k p d =
+        #3 (N.step m k (N.sgd 0.1) (p, N.initState (N.sgd 0.1) m) d)
+      val big = [(vec [1000.0, 0.0], vec [1.0, 0.0])]
+      val () = checkReal "CE([1000,0],[1,0]) = 0, autodiff path"
+                 (0.0, stepLoss ce N.CrossEntropy ceP big)
+      val () = checkVec "CE gradient there is 0"
+                 ([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], N.gradient ce N.CrossEntropy ceP big)
+      (* wrong class: loss 1000, dL/dlogits = softmax - target = [1, -1] *)
+      val wrong = [(vec [1000.0, 0.0], vec [0.0, 1.0])]
+      val () = checkReal "CE([1000,0],[0,1]) = 1000, autodiff path"
+                 (1000.0, stepLoss ce N.CrossEntropy ceP wrong)
+      val () = checkVec "CE gradient for the wrong class"
+                 ([1000.0, 0.0, ~1000.0, 0.0, 1.0, ~1.0],
+                  N.gradient ce N.CrossEntropy ceP wrong)
+      val () = checkReal "CE([-1000,-1000],[1,0]) = ln 2, autodiff path"
+                 (Math.ln 2.0, stepLoss ce N.CrossEntropy ceP
+                                 [(vec [~1000.0, ~1000.0], vec [1.0, 0.0])])
+      val tanh1 = N.stack [N.dense (1, 1, N.Tanh)]
+      fun at m w = Vector.sub (N.predict m (vec [w, 0.0]) (vec [1.0]), 0)
+      val () = checkReal "tanh 400 = 1" (1.0, at tanh1 400.0)
+      val () = checkReal "tanh -400 = -1" (~1.0, at tanh1 ~400.0)
+      val () = checkReal "tanh 1" (Math.tanh 1.0, at tanh1 1.0)
+      val () = checkReal "tanh -1" (Math.tanh ~1.0, at tanh1 ~1.0)
+      val () = checkReal "sigmoid 800 = 1" (1.0, at sigm 800.0)
+      val () = checkReal "sigmoid -800 = 0" (0.0, at sigm ~800.0)
+      fun gradAt m w = N.gradient m N.MSE (vec [w, 0.0]) [(vec [1.0], vec [0.0])]
+      val () = checkVec "tanh gradient at 400 = 0" ([0.0, 0.0], gradAt tanh1 400.0)
+      val () = checkVec "tanh gradient at -400 = 0" ([0.0, 0.0], gradAt tanh1 ~400.0)
+      val () = checkVec "sigmoid gradient at 800 = 0" ([0.0, 0.0], gradAt sigm 800.0)
+      val () = checkVec "sigmoid gradient at -800 = 0" ([0.0, 0.0], gradAt sigm ~800.0)
+      (* d/dz y^2 = 2 y y', with y' = 1 - y^2 for tanh and y (1 - y) for sigmoid *)
+      fun tanhG z = let val y = Math.tanh z in 2.0 * y * (1.0 - y * y) end
+      fun sigG z = let val y = 1.0 / (1.0 + Math.exp (~ z)) in 2.0 * y * y * (1.0 - y) end
+      val () = checkVec "tanh gradient at 1" ([tanhG 1.0, tanhG 1.0], gradAt tanh1 1.0)
+      val () = checkVec "tanh gradient at -1" ([tanhG ~1.0, tanhG ~1.0], gradAt tanh1 ~1.0)
+      val () = checkVec "sigmoid gradient at 1" ([sigG 1.0, sigG 1.0], gradAt sigm 1.0)
+      val () = checkVec "sigmoid gradient at -1" ([sigG ~1.0, sigG ~1.0], gradAt sigm ~1.0)
+
+      (* ===== malformed arguments ===== *)
+      val () = section "malformed arguments raise Shape"
+      fun shape name f = check name ((ignore (f ()); false) handle N.Shape _ => true | _ => false)
+      val two = N.stack [N.dense (1, 2, N.Id)]
+      val zero4 = vec [0.0, 0.0, 0.0, 0.0]
+      fun badTarget (name, kind, y) =
+        let val d = [(vec [1.0], vec y)]
+        in
+          shape (name ^ ": lossOf") (fn () => N.lossOf two kind zero4 d);
+          shape (name ^ ": step") (fn () => stepLoss two kind zero4 d);
+          shape (name ^ ": gradient") (fn () => N.gradient two kind zero4 d)
+        end
+      val () = badTarget ("MSE, short target", N.MSE, [1.0])
+      val () = badTarget ("MSE, long target", N.MSE, [1.0, 1.0, 1.0])
+      val () = badTarget ("CE, short target", N.CrossEntropy, [1.0])
+      val () = badTarget ("CE, long target", N.CrossEntropy, [1.0, 0.0, 0.0])
+      fun trainFor n = N.train { model = lin, loss = N.MSE, optim = N.sgd 0.1,
+                                 epochs = n, init = p0 } data
+      val () = checkInt "0 epochs: empty curve" (0, length (#2 (trainFor 0)))
+      val () = shape "-1 epochs" (fn () => trainFor ~1)
+
+      (* ===== seeds ===== *)
+      val () = section "seed range"
+      fun init seed = Vector.foldr (op ::) [] (N.initParams mlp { seed = seed, scale = 0.5 })
+      val () = checkVec "seed 2^31-1 is accepted (equals seed -1 mod 2^24)"
+                 (init ~1, N.initParams mlp { seed = 2147483647, scale = 0.5 })
     in () end
 
   fun run () = (reset (); runAll (); Harness.run ())

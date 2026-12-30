@@ -15,7 +15,8 @@
 
    Conventions:
    - All operations are pure; tensors never mutate after construction.
-   - Shape errors (size mismatches, bad axes, non-broadcastable operands,
+   - Shape errors (size mismatches, negative dimensions, more than 2^31 - 1
+     elements (counting zero-sized dimensions as 1), bad axes, non-broadcastable operands,
      ragged rows, malformed `einsum` specs) raise `Shape` with a message.
    - Elementwise binary operations broadcast their operands using NumPy rules:
      shapes are right-aligned and, per axis, the sizes must be equal or one of
@@ -84,7 +85,10 @@ sig
   val scale     : real -> t -> t
   val addScalar : real -> t -> t
 
-  (* ---- reductions over all elements ---- *)
+  (* ---- reductions over all elements ----
+
+     The maximum and minimum functions, including `argmaxAll` and `maxAxis`,
+     skip NaN elements; the result is NaN (index 0) only if all are NaN. *)
 
   val sumAll  : t -> real
   val prodAll : t -> real
@@ -116,7 +120,8 @@ sig
      "<in0>,<in1>,...-><out>" with single-letter indices, e.g.
      "ij,jk->ik" (matmul), "ij->ji" (transpose), "ii->" (trace),
      "i,i->" (dot), "ij->" (sum all). Repeated indices not present in the
-     output are summed. Spaces are ignored. *)
+     output are summed. Spaces are ignored. Raises Shape if an index is not an
+     ASCII letter or digit, or is repeated in the output. *)
   val einsum : string -> t list -> t
 
   (* ---- comparison & formatting ---- *)

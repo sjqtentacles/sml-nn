@@ -76,7 +76,13 @@ sig
     val pow  : t * real -> t
   end
 
-  (* f'(x) for a scalar function written over dual numbers. *)
+  (* f'(x) for a scalar function written over dual numbers.
+
+     Calls may be nested, and the inner function may use the outer variables:
+     the outer perturbation does not leak into the inner derivative.  This holds
+     for `deriv`, `directionalDeriv`, `grad`, `jacobian` and `hessian`.  An
+     inner call evaluates its function twice per pass and subtracts the leak, so
+     a leak many orders of magnitude larger than the result costs it digits. *)
   val deriv : (Dual.t -> Dual.t) -> real -> real
 
   (* Directional derivative of a scalar field f at point `x` along `dir`:
